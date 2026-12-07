@@ -101,6 +101,7 @@
 |------|------|
 | `server/src/routes/mathforadults.ts` | 앱용 공개 API — 문의 등록/조회(`inquiries`), 답변 읽음 처리(`inquiries/read`), 접속 ping(`device-ping`), 익명 사용 이벤트(`events` — 소코반·광고 지표), 소셜 로그인·진도·IAP·힌트쿠폰. |
 | `server/public/admin/mfa.js` | 관리자 화면 전체(통계·소코반/광고·유저·결제·문의). `index.html` 의 `#mfaDashboard` 껍데기를 채운다. 전역은 `mfaEnter` 하나, 클릭은 `data-act` 위임. |
+| `server/src/services/mfaIap.ts` · `server/src/services/mfaRefunds.ts` | 인앱결제 영수증 검증(Apple JWS·Play 서명)과 환불 처리. 환불: Apple 서버 알림 V2(`POST /api/mathforadults/iap/apple-notifications`, App Store Connect에 URL 등록) + Google Play voidedpurchases 1시간 주기 조회(env `MFA_PLAY_SERVICE_ACCOUNT_JSON`, 서비스 계정 키 JSON 한 줄). 환불 시 `mfa_purchases.refunded_at` 기록 → `/entitlements` 광고 제거 회수, 힌트쿠폰은 잔액 한도까지 회수. |
 | `server/public/admin/mfa.css` | 관리자 mfa 화면 스타일(`#mfaDashboard`·`.mfa-*`·`.mfa-modal` 범위만). |
 
 ### 공용 파일 안의 MFA 구역 (해당 줄/블록만 성인의 수학 소유)
