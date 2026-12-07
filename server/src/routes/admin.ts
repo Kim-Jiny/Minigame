@@ -10,6 +10,7 @@ import { tierFor, resolveTier } from '../services/ppTier'; // [PP] 승인 큐 �
 import { getSettings as getBotSettings, updateSettings as updateBotSettings, getRuntimeStatus as getBotRuntime } from '../services/botService'; // [BOT]
 import { getLiveStats } from '../socket';
 import { getUsersMetrics, getMatchingMetrics, getHealthMetrics, getEconomyMetrics, getOpsSummary, getAlerts, clampDays, opsCleanupIfDue } from '../services/opsMetrics'; // [OPS]
+import { refundStatus, runGoogleSync } from '../services/mfaRefunds'; // [MFA] 환불 감지 상태
 import multer from 'multer'; // [SAJA] 사자툰 만화 이미지 업로드용
 // [SAJA] sharp 는 네이티브 모듈 — 로드 실패가 서버 전체를 죽이지 않도록 업로드 시점에 지연 로딩한다.
 import path from 'path';
@@ -1705,6 +1706,8 @@ router.get('/mfa/purchases', verifyAdminToken, async (req: Request, res: Respons
     if (status === 'verified' || status === 'failed') {
       params.push(status === 'verified');
       conditions.push(`p.verified = $${params.length}`);
+    } else if (status === 'refunded') {
+      conditions.push('p.refunded_at IS NOT NULL');
     }
     if (q) {
       params.push(`%${q}%`);
@@ -1735,7 +1738,7 @@ router.get('/mfa/purchases', verifyAdminToken, async (req: Request, res: Respons
     const total = totalRes.rows[0].c;
     const result = await pool.query(
       `SELECT p.id, p.user_id, u.nickname, u.email, p.platform, p.product_id, p.transaction_id,
-              p.kind, p.verified, p.status, p.environment, p.created_at
+              p.kind, p.verified, p.status, p.environment, p.created_at, p.refunded_at
        FROM mfa_purchases p
        LEFT JOIN mfa_users u ON p.user_id = u.id
        ${where}
@@ -1750,7 +1753,8 @@ router.get('/mfa/purchases', verifyAdminToken, async (req: Request, res: Respons
          COUNT(*) FILTER (WHERE NOT verified)::int AS failed,
          COUNT(*) FILTER (WHERE verified AND kind = 'hint_coupons')::int AS hint_coupons,
          COUNT(*) FILTER (WHERE verified AND kind = 'remove_ads')::int AS remove_ads,
-         COUNT(*) FILTER (WHERE verified AND created_at >= CURRENT_DATE - 29)::int AS verified_30d
+         COUNT(*) FILTER (WHERE verified AND created_at >= CURRENT_DATE - 29)::int AS verified_30d,
+         COUNT(*) FILTER (WHERE refunded_at IS NOT NULL)::int AS refunded
        FROM mfa_purchases`
     );
     res.json({
@@ -1763,6 +1767,44 @@ router.get('/mfa/purchases', verifyAdminToken, async (req: Request, res: Respons
   } catch (error) {
     console.error('MFA admin list purchases error:', error);
     res.status(500).json({ error: 'Failed to load purchases' });
+  }
+});
+
+// GET /api/admin/mfa/refunds - 환불 감지 상태(Google Play 주기 조회 · Apple 서버 알림) + 최근 환불 내역
+router.get('/mfa/refunds', verifyAdminToken, async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const pool = getPool();
+    if (!pool) {
+      res.status(500).json({ error: 'Database not available' });
+      return;
+    }
+    const recent = await pool.query(
+      `SELECT p.id, p.user_id, u.nickname, p.platform, p.product_id, p.kind, p.refunded_at
+       FROM mfa_purchases p LEFT JOIN mfa_users u ON p.user_id = u.id
+       WHERE p.refunded_at IS NOT NULL ORDER BY p.refunded_at DESC LIMIT 20`
+    );
+    const clawed = await pool.query(
+      `SELECT COALESCE(-SUM(delta), 0)::int AS n FROM mfa_coupon_log WHERE reason = 'refund'`
+    );
+    res.json({
+      google: refundStatus.google,
+      apple: refundStatus.apple,
+      recent: recent.rows,
+      clawedBackCoupons: clawed.rows[0].n,
+    });
+  } catch (error) {
+    console.error('MFA admin refunds status error:', error);
+    res.status(500).json({ error: 'Failed to load refund status' });
+  }
+});
+
+// POST /api/admin/mfa/refunds/sync - Google Play 환불 목록을 지금 바로 조회(권한·키 설정 확인용)
+router.post('/mfa/refunds/sync', verifyAdminToken, async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const r = await runGoogleSync(30);
+    res.json({ success: true, seen: r.seen, applied: r.applied, google: refundStatus.google });
+  } catch (error: any) {
+    res.json({ success: false, error: String(error?.message || error).slice(0, 300), google: refundStatus.google });
   }
 });
 

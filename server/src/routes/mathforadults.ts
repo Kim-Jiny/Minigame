@@ -18,7 +18,7 @@ import {
   MFA_PRODUCTS,
   VerifyResult,
 } from '../services/mfaIap';
-import { applyMfaRefund } from '../services/mfaRefunds';
+import { applyMfaRefund, recordAppleNotification, refundStatus } from '../services/mfaRefunds';
 
 const router = Router();
 
@@ -604,6 +604,7 @@ router.post('/iap/apple-notifications', async (req: Request, res: Response): Pro
       res.status(400).json({ error: 'invalid notification' });
       return;
     }
+    recordAppleNotification(String(n.notificationType || '-'), null);
     if ((n.notificationType === 'REFUND' || n.notificationType === 'REVOKE') && n.transaction?.verified) {
       const pool = getPool();
       if (!pool) {
@@ -613,6 +614,7 @@ router.post('/iap/apple-notifications', async (req: Request, res: Response): Pro
       const t = n.transaction;
       if (t.transactionId) {
         const out = await applyMfaRefund(pool, 'ios', t.transactionId, t.productId, `apple_${n.notificationType}`);
+        refundStatus.apple.lastApplied = out.applied;
         console.log(`MFA apple ${n.notificationType} txn ${t.transactionId}: applied=${out.applied} clawedBack=${out.clawedBack}`);
       }
     }
