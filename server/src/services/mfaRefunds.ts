@@ -182,7 +182,8 @@ export async function syncGoogleVoidedPurchases(days = 7): Promise<{ seen: numbe
   const pool = getPool();
   if (!sa || !pool) return { seen: 0, applied: 0 };
   const token = await googleAccessToken(sa);
-  const startTime = Date.now() - days * 24 * 60 * 60 * 1000;
+  // Google은 시작 시각이 30일 이내여야 한다(경계값은 거부) → 29일로 제한.
+  const startTime = Date.now() - Math.min(days, 29) * 24 * 60 * 60 * 1000;
   let applied = 0;
   let seen = 0;
   let pageToken: string | undefined;
