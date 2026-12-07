@@ -567,7 +567,7 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
     }
 
     if (refundedBlocked) {
-      res.json({ verified: false, kind, coupons: 0, alreadyProcessed: true, reason: 'refunded' });
+      res.json({ verified: false, kind, coupons: 0, alreadyProcessed: true, reason: 'refunded', transactionId });
       return;
     }
 
@@ -579,6 +579,7 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
       alreadyProcessed,
       reason: result.reason,
       balance,
+      transactionId,
     });
   } catch (error) {
     console.error('MFA iap verify error:', error);
@@ -618,6 +619,36 @@ router.post('/iap/apple-notifications', async (req: Request, res: Response): Pro
     res.json({ ok: true });
   } catch (error) {
     console.error('MFA apple notification error:', error);
+    res.status(500).json({ error: 'failed' });
+  }
+});
+
+// POST /api/mathforadults/iap/refund-status — 로그인 없이(게스트) 구매한 기기가 "내 거래가 환불됐나"를
+//   확인하는 용도. body: { platform, transactionIds: string[] } → { refunded: string[] }
+//   거래 번호는 스토어가 발급한 값이라 추측할 수 없고, 응답은 환불 여부만 알려줄 뿐 계정·결제 정보는 없다.
+router.post('/iap/refund-status', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const pool = getPool();
+    if (!pool) {
+      res.status(500).json({ error: 'Database not available' });
+      return;
+    }
+    const platform = req.body?.platform === 'ios' || req.body?.platform === 'android' ? req.body.platform : null;
+    const ids: string[] = Array.isArray(req.body?.transactionIds)
+      ? req.body.transactionIds.filter((x: unknown) => typeof x === 'string' && x).slice(0, 20)
+      : [];
+    if (!platform || ids.length === 0) {
+      res.status(400).json({ error: 'platform and transactionIds required' });
+      return;
+    }
+    const r = await pool.query(
+      `SELECT transaction_id FROM mfa_purchases
+       WHERE platform = $1 AND transaction_id = ANY($2::text[]) AND refunded_at IS NOT NULL`,
+      [platform, ids]
+    );
+    res.json({ refunded: r.rows.map((x) => x.transaction_id) });
+  } catch (error) {
+    console.error('MFA refund-status error:', error);
     res.status(500).json({ error: 'failed' });
   }
 });
