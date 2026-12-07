@@ -14,6 +14,7 @@ import adminRouter from './routes/admin';
 import catchTheRuleRouter from './routes/catchtherule'; // [CTR] CatchTheRule 소유 — 삭제 금지
 import sajatoonRouter from './routes/sajatoon'; // [SAJA] 사자툰 소유 — 삭제 금지
 import mathForAdultsRouter from './routes/mathforadults'; // [MFA] 성인의 수학 소유 — 삭제 금지
+import { startMfaRefundWatcher } from './services/mfaRefunds'; // [MFA] 환불 감시 — 삭제 금지
 import perlerPixelRouter, { ppAppleAppSiteAssociation, ppSharePage } from './routes/perlerpixel'; // [PP] PerlerPixel 소유 — 삭제 금지
 import pokerStyleRouter from './routes/pokerstyle'; // [PS] PokerStyle 소유 — 삭제 금지
 import path from 'path';
@@ -116,6 +117,7 @@ async function start() {
   try {
     // 데이터베이스 연결
     await setupDatabase();
+    startMfaRefundWatcher(); // [MFA] Google Play 환불 주기 조회(서비스 계정 설정 시)
 
     httpServer.listen(PORT, () => {
       console.log(`🎮 Minigame Server running on port ${PORT}`);

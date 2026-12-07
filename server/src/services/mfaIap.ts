@@ -29,13 +29,13 @@ export interface VerifyResult {
   accountUuid?: string;
 }
 
-/** iOS StoreKit2 JWS(서명된 트랜잭션) 검증. */
-export function verifyApple(jws: string): VerifyResult {
+/** Apple이 서명한 JWS(트랜잭션·서버 알림 공통)의 서명·인증서 체인을 검증하고 payload를 돌려준다. */
+function verifyAppleJws(jws: string): { payload?: any; reason?: string } {
   try {
     const decoded = jwt.decode(jws, { complete: true });
-    if (!decoded || typeof decoded === 'string') return { verified: false, reason: 'decode_failed' };
+    if (!decoded || typeof decoded === 'string') return { reason: 'decode_failed' };
     const x5c = (decoded.header as any).x5c as string[] | undefined;
-    if (!x5c || x5c.length < 2) return { verified: false, reason: 'no_x5c' };
+    if (!x5c || x5c.length < 2) return { reason: 'no_x5c' };
 
     const certs = x5c.map((b64) => new X509Certificate(Buffer.from(b64, 'base64')));
     const leaf = certs[0];
@@ -46,38 +46,69 @@ export function verifyApple(jws: string): VerifyResult {
 
     // 2) 인증서 체인 검증 (leaf ← intermediate ← root)
     for (let i = 0; i < certs.length - 1; i++) {
-      if (!certs[i].verify(certs[i + 1].publicKey)) {
-        return { verified: false, reason: `chain_break_${i}` };
-      }
+      if (!certs[i].verify(certs[i + 1].publicKey)) return { reason: `chain_break_${i}` };
     }
     const root = certs[certs.length - 1];
-    if (!root.verify(root.publicKey)) return { verified: false, reason: 'root_not_self_signed' };
+    if (!root.verify(root.publicKey)) return { reason: 'root_not_self_signed' };
 
     // 3) 루트가 Apple Root CA 인지 확인 (+ 선택적 지문 핀닝: env MFA_APPLE_ROOT_SHA256)
     const pin = process.env.MFA_APPLE_ROOT_SHA256;
     if (pin) {
       if (root.fingerprint256.replace(/:/g, '').toUpperCase() !== pin.replace(/:/g, '').toUpperCase()) {
-        return { verified: false, reason: 'root_fingerprint_mismatch' };
+        return { reason: 'root_fingerprint_mismatch' };
       }
     } else if (!/Apple Root CA/i.test(root.subject)) {
-      return { verified: false, reason: 'root_not_apple' };
+      return { reason: 'root_not_apple' };
     }
-
-    // 4) 번들ID 확인
-    if (payload.bundleId && payload.bundleId !== IOS_BUNDLE_ID) {
-      return { verified: false, reason: 'bundle_mismatch' };
-    }
-
-    return {
-      verified: true,
-      productId: payload.productId,
-      transactionId: String(payload.transactionId ?? payload.originalTransactionId ?? ''),
-      environment: payload.environment,
-      accountUuid: typeof payload.appAccountToken === 'string' ? payload.appAccountToken : undefined,
-    };
+    return { payload };
   } catch (e: any) {
-    return { verified: false, reason: 'apple_verify_error:' + (e?.message || 'unknown') };
+    return { reason: 'apple_verify_error:' + (e?.message || 'unknown') };
   }
+}
+
+/** iOS StoreKit2 JWS(서명된 트랜잭션) 검증. */
+export function verifyApple(jws: string): VerifyResult {
+  const { payload, reason } = verifyAppleJws(jws);
+  if (!payload) return { verified: false, reason };
+
+  // 4) 번들ID 확인
+  if (payload.bundleId && payload.bundleId !== IOS_BUNDLE_ID) {
+    return { verified: false, reason: 'bundle_mismatch' };
+  }
+
+  return {
+    verified: true,
+    productId: payload.productId,
+    transactionId: String(payload.transactionId ?? payload.originalTransactionId ?? ''),
+    environment: payload.environment,
+    accountUuid: typeof payload.appAccountToken === 'string' ? payload.appAccountToken : undefined,
+  };
+}
+
+export interface AppleNotification {
+  ok: boolean;
+  reason?: string;
+  notificationType?: string;
+  subtype?: string;
+  /** 알림에 담긴 트랜잭션(signedTransactionInfo) 검증 결과. */
+  transaction?: VerifyResult;
+}
+
+/** App Store Server Notifications V2 의 signedPayload 검증(서명·체인·번들ID) 후 내부 트랜잭션까지 푼다. */
+export function verifyAppleNotification(signedPayload: string): AppleNotification {
+  const { payload, reason } = verifyAppleJws(signedPayload);
+  if (!payload) return { ok: false, reason };
+  const data = payload.data;
+  if (!data || data.bundleId !== IOS_BUNDLE_ID) return { ok: false, reason: 'bundle_mismatch' };
+  const out: AppleNotification = {
+    ok: true,
+    notificationType: payload.notificationType,
+    subtype: payload.subtype,
+  };
+  if (typeof data.signedTransactionInfo === 'string') {
+    out.transaction = verifyApple(data.signedTransactionInfo);
+  }
+  return out;
 }
 
 /** Android Play 결제 서명 검증 (originalJson + signature, 앱 공개키). */

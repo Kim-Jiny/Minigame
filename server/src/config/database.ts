@@ -715,6 +715,8 @@ export async function setupDatabase() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE UNIQUE INDEX IF NOT EXISTS uq_mfa_purchases_txn ON mfa_purchases(platform, transaction_id);
+      -- 환불/취소된 거래(광고 제거 권한 회수·쿠폰 회수 판단용). 삭제·리팩터링 금지.
+      ALTER TABLE mfa_purchases ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMP;
 
       -- 힌트쿠폰 잔액은 기기 로컬 병합(max merge) 대신 계정 서버 잔액으로 원자적 증감한다
       -- (로그아웃 후 소모→재로그인 시 부활하는 구멍을 막기 위함). 삭제·리팩터링 금지.

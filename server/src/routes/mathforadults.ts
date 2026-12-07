@@ -11,7 +11,14 @@ import {
   verifyMfaToken,
   randomGuestNickname,
 } from '../services/mfaAuth';
-import { verifyApple as verifyAppleIap, verifyAndroid as verifyAndroidIap, MFA_PRODUCTS, VerifyResult } from '../services/mfaIap';
+import {
+  verifyApple as verifyAppleIap,
+  verifyAndroid as verifyAndroidIap,
+  verifyAppleNotification,
+  MFA_PRODUCTS,
+  VerifyResult,
+} from '../services/mfaIap';
+import { applyMfaRefund } from '../services/mfaRefunds';
 
 const router = Router();
 
@@ -496,6 +503,7 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
     const client = await pool.connect();
     let alreadyProcessed: boolean;
     let balance: number | undefined;
+    let refundedBlocked = false;
     try {
       await client.query('BEGIN');
       // 기록(transaction 중복 시 재지급 방지). 새로 들어온 경우만 inserted.
@@ -518,6 +526,15 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
       );
       alreadyProcessed = ins.rows.length === 0;
 
+      // 이미 환불/취소된 거래의 영수증이 다시 들어오면(복원·재전달) 지급·권한 부여 없이 거절한다.
+      if (alreadyProcessed) {
+        const prev = await client.query(
+          'SELECT refunded_at FROM mfa_purchases WHERE platform = $1 AND transaction_id = $2',
+          [platform, transactionId]
+        );
+        refundedBlocked = !!prev.rows[0]?.refunded_at;
+      }
+
       // 로그인 계정(userId != null)이면 힌트쿠폰을 서버 계정 잔액에 원자적으로 반영하고
       // 그 최종값(balance)을 내려준다 — 클라이언트는 이 값을 그대로 신뢰해서 덮어쓴다.
       // (로컬 병합(max merge) 기반이던 예전 방식의 "로그아웃 후 소모→재로그인 시 부활" 버그를
@@ -525,7 +542,7 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
       // 상태가 서버와 어긋나지 않게 한다.
       // 게스트(userId == null)는 서버 잔액 개념이 없음 — balance는 응답에 안 실리고
       // (undefined), 클라이언트가 응답의 coupons(증분량)를 이 기기 로컬에만 반영한다.
-      if (kind === 'hint_coupons' && userId !== null) {
+      if (kind === 'hint_coupons' && userId !== null && !refundedBlocked) {
         if (!alreadyProcessed && result.verified && product?.coupons) {
           const upd = await client.query(
             'UPDATE mfa_users SET hint_coupon_balance = hint_coupon_balance + $2 WHERE id = $1 RETURNING hint_coupon_balance',
@@ -549,6 +566,11 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
       client.release();
     }
 
+    if (refundedBlocked) {
+      res.json({ verified: false, kind, coupons: 0, alreadyProcessed: true, reason: 'refunded' });
+      return;
+    }
+
     res.json({
       verified: result.verified,
       kind,
@@ -564,6 +586,42 @@ router.post('/iap/verify', async (req: Request, res: Response): Promise<void> =>
   }
 });
 
+// POST /api/mathforadults/iap/apple-notifications — App Store Server Notifications V2 수신.
+//   App Store Connect > 앱 정보 > App Store 서버 알림 URL(프로덕션·샌드박스 모두)에 이 주소를 등록한다.
+//   body: { signedPayload }  — Apple 서명(JWS)·인증서 체인·번들ID 를 검증하므로 인증 헤더는 없다.
+//   REFUND / REVOKE(가족 공유 회수) 만 처리하고 나머지는 200 으로 무시한다(Apple은 비2xx면 재전송).
+router.post('/iap/apple-notifications', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const signed = typeof req.body?.signedPayload === 'string' ? req.body.signedPayload : '';
+    if (!signed) {
+      res.status(400).json({ error: 'signedPayload required' });
+      return;
+    }
+    const n = verifyAppleNotification(signed);
+    if (!n.ok) {
+      console.warn('MFA apple notification rejected:', n.reason);
+      res.status(400).json({ error: 'invalid notification' });
+      return;
+    }
+    if ((n.notificationType === 'REFUND' || n.notificationType === 'REVOKE') && n.transaction?.verified) {
+      const pool = getPool();
+      if (!pool) {
+        res.status(500).json({ error: 'Database not available' });
+        return;
+      }
+      const t = n.transaction;
+      if (t.transactionId) {
+        const out = await applyMfaRefund(pool, 'ios', t.transactionId, t.productId, `apple_${n.notificationType}`);
+        console.log(`MFA apple ${n.notificationType} txn ${t.transactionId}: applied=${out.applied} clawedBack=${out.clawedBack}`);
+      }
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('MFA apple notification error:', error);
+    res.status(500).json({ error: 'failed' });
+  }
+});
+
 // GET /api/mathforadults/entitlements — 계정 기준 영구 엔타이틀먼트(광고 제거 등) 조회.
 // 다른 기기에서 로그인했을 때 "이 계정은 이미 광고 제거를 샀었다"를 복원하는 용도.
 router.get('/entitlements', async (req: Request, res: Response): Promise<void> => {
@@ -576,7 +634,7 @@ router.get('/entitlements', async (req: Request, res: Response): Promise<void> =
       return;
     }
     const r = await pool.query(
-      `SELECT 1 FROM mfa_purchases WHERE user_id = $1 AND kind = 'remove_ads' AND verified = TRUE LIMIT 1`,
+      `SELECT 1 FROM mfa_purchases WHERE user_id = $1 AND kind = 'remove_ads' AND verified = TRUE AND refunded_at IS NULL LIMIT 1`,
       [userId]
     );
     const bal = await pool.query('SELECT hint_coupon_balance FROM mfa_users WHERE id = $1', [userId]);
