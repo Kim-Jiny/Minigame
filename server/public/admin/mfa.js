@@ -492,10 +492,11 @@
   // ───────────────────────── 결제 ─────────────────────────
   function buildPurchasesPane() {
     $('#mfa-pane-purchases').innerHTML =
+      `<div id="mfaRefundPanel"></div>` +
       `<div id="mfaPurchaseKpis"></div>` +
       `<div class="mfa-bar">` +
       `<input class="mfa-input search" id="mfaPurQ" placeholder="닉네임 · 이메일 검색" data-enter="purchases-search">` +
-      `<select class="mfa-select" id="mfaPurStatus" data-change="purchases-search"><option value="all">검증 전체</option><option value="verified">검증됨</option><option value="failed">실패</option></select>` +
+      `<select class="mfa-select" id="mfaPurStatus" data-change="purchases-search"><option value="all">검증 전체</option><option value="verified">검증됨</option><option value="failed">실패</option><option value="refunded">환불됨</option></select>` +
       `<select class="mfa-select" id="mfaPurKind" data-change="purchases-search"><option value="">종류 전체</option><option value="hint_coupons">힌트쿠폰</option><option value="remove_ads">광고 제거</option></select>` +
       `<select class="mfa-select" id="mfaPurPlatform" data-change="purchases-search"><option value="">플랫폼 전체</option><option value="ios">iOS</option><option value="android">Android</option></select>` +
       `<input class="mfa-input" id="mfaPurFrom" type="date" data-change="purchases-search" title="시작일"><span class="mfa-note">~</span><input class="mfa-input" id="mfaPurTo" type="date" data-change="purchases-search" title="종료일">` +
@@ -516,6 +517,7 @@
   async function loadPurchases() {
     const body = $('#mfaPurchasesBody');
     try {
+      loadRefundPanel();
       const d = await get('purchases', { ...purchaseFilters(), page: S.purchases.page, limit: 30 });
       if (failed(d)) throw new Error('load');
       const s = d.summary;
@@ -525,6 +527,7 @@
         kpi('검증 실패', num(s.failed), s.total ? `실패율 ${pctTxt(pct(s.failed, s.total))}` : '', s.failed ? 'warn' : ''),
         kpi('힌트쿠폰', num(s.hint_coupons), '검증 완료'),
         kpi('광고 제거', num(s.remove_ads), '검증 완료'),
+        kpi('환불', num(s.refunded), s.total ? `전체의 ${pctTxt(pct(s.refunded, s.total))}` : '', s.refunded ? 'warn' : ''),
       ].join('')}</div>`;
       if (!d.purchases.length) {
         body.innerHTML = empty('조건에 맞는 결제 내역이 없어요.');
@@ -532,12 +535,62 @@
         return;
       }
       body.innerHTML = `<div class="mfa-table-wrap"><table class="mfa-table"><thead><tr><th>ID</th><th>유저</th><th>플랫폼</th><th>상품</th><th>종류</th><th>검증</th><th>환경</th><th>일시</th></tr></thead><tbody>${d.purchases
-        .map((p) => `<tr class="${p.user_id ? 'click' : ''}" ${p.user_id ? `data-act="user-open" data-id="${p.user_id}"` : ''}><td class="muted">${p.id}</td><td>${p.user_id ? `<b>${esc(p.nickname || '-')}</b> <span class="muted">#${p.user_id}</span>` : '<span class="muted">(탈퇴)</span>'}</td><td><span class="mfa-badge">${esc(p.platform)}</span></td><td>${esc(p.product_id)}</td><td>${esc(p.kind || '-')}</td><td>${p.verified ? '<span class="mfa-badge ok">검증됨</span>' : `<span class="mfa-badge bad">${esc(p.status || 'failed')}</span>`}</td><td class="muted">${esc(p.environment || '-')}</td><td class="muted">${fdt(p.created_at)}</td></tr>`)
+        .map((p) => `<tr class="${p.user_id ? 'click' : ''}" ${p.user_id ? `data-act="user-open" data-id="${p.user_id}"` : ''}><td class="muted">${p.id}</td><td>${p.user_id ? `<b>${esc(p.nickname || '-')}</b> <span class="muted">#${p.user_id}</span>` : '<span class="muted">(탈퇴)</span>'}</td><td><span class="mfa-badge">${esc(p.platform)}</span></td><td>${esc(p.product_id)}</td><td>${esc(p.kind || '-')}</td><td>${p.refunded_at ? '<span class="mfa-badge bad">환불됨</span>' : p.verified ? '<span class="mfa-badge ok">검증됨</span>' : `<span class="mfa-badge bad">${esc(p.status || 'failed')}</span>`}</td><td class="muted">${esc(p.environment || '-')}</td><td class="muted">${fdt(p.created_at)}</td></tr>`)
         .join('')}</tbody></table></div>`;
       pager('#mfaPurchasesPager', d, 'purchases-page');
     } catch (e) {
       body.innerHTML = empty('결제 내역을 불러오지 못했어요.', 'purchases-search');
     }
+  }
+
+  // 환불 감지 상태 패널(Google Play 주기 조회 · Apple 서버 알림) — 설정이 잘 됐는지 여기서 바로 확인한다.
+  async function loadRefundPanel() {
+    const el = $('#mfaRefundPanel');
+    if (!el) return;
+    try {
+      const d = await get('refunds');
+      if (failed(d)) throw new Error('load');
+      const g = d.google;
+      const a = d.apple;
+      const gBadge = !g.configured
+        ? '<span class="mfa-badge warn">키 미설정</span>'
+        : g.ok === false
+        ? '<span class="mfa-badge bad">오류</span>'
+        : g.ok
+        ? '<span class="mfa-badge ok">정상</span>'
+        : '<span class="mfa-badge">조회 전</span>';
+      const gLine = g.lastRunAt
+        ? `마지막 조회 ${fdt(g.lastRunAt)} <span class="hint">${ago(g.lastRunAt)}</span> · Google 환불 ${num(g.seen)}건 중 새로 반영 ${num(g.applied)}건`
+        : '서버 시작 후 아직 조회하지 않았어요(시작 30초 뒤 첫 조회)';
+      const aLine = a.lastAt
+        ? `마지막 알림 ${fdt(a.lastAt)} <span class="hint">${ago(a.lastAt)}</span> · ${esc(a.lastType)}${a.lastApplied === true ? ' · 반영됨' : ''} · 누적 ${num(a.total)}건`
+        : '수신한 알림이 아직 없어요. App Store Connect의 서버 알림 URL·V2 설정을 확인하세요';
+      const rows = d.recent.length
+        ? `<table class="mini"><thead><tr><th>환불 일시</th><th>유저</th><th>플랫폼</th><th>상품</th></tr></thead><tbody>${d.recent
+            .map((r) => `<tr><td>${fdt(r.refunded_at)}</td><td>${r.user_id ? `<b>${esc(r.nickname || '-')}</b> <span class="muted">#${r.user_id}</span>` : '<span class="muted">(게스트/탈퇴)</span>'}</td><td>${esc(r.platform)}</td><td>${esc(r.product_id)}</td></tr>`)
+            .join('')}</tbody></table>`
+        : '<div class="hint">환불된 결제가 아직 없어요</div>';
+      el.innerHTML =
+        `<div class="mfa-panel"><h3>환불 감지 <span class="hint">· 서버 재시작 시 상태가 초기화돼요</span></h3>` +
+        `<div class="sec"><h4>Google Play ${gBadge} <button class="mfa-btn" data-act="refunds-sync" style="margin-left:8px">지금 조회</button></h4><div class="hint">${gLine}</div>${g.error ? `<div class="hint" style="color:#ef6f7b">${esc(g.error)}</div>` : ''}</div>` +
+        `<div class="sec"><h4>App Store 서버 알림</h4><div class="hint">${aLine}</div></div>` +
+        `<div class="sec"><h4>최근 환불 <span class="hint">· 회수한 힌트쿠폰 ${num(d.clawedBackCoupons)}개</span></h4>${rows}</div></div>`;
+    } catch (e) {
+      el.innerHTML = '<div class="mfa-panel"><h3>환불 감지</h3><div class="hint">상태를 불러오지 못했어요</div></div>';
+    }
+  }
+
+  async function syncRefundsNow() {
+    toast('Google Play 환불을 조회하는 중이에요…');
+    try {
+      const r = await api('/api/admin/mfa/refunds/sync', { method: 'POST' });
+      if (r.success) toast(`조회 완료 · Google 환불 ${num(r.seen)}건 중 새로 반영 ${num(r.applied)}건`, 'ok');
+      else toast(r.error || '조회에 실패했어요', 'bad');
+    } catch (e) {
+      toast('요청에 실패했어요', 'bad');
+    }
+    loadRefundPanel();
+    loadPurchases();
   }
 
   async function exportPurchasesCsv() {
@@ -723,6 +776,7 @@
     'purchases-search': () => { S.purchases.page = 1; loadPurchases(); },
     'purchases-page': (t) => { S.purchases.page = Math.max(1, S.purchases.page + +t.dataset.v); loadPurchases(); },
     'purchases-csv': () => exportPurchasesCsv(),
+    'refunds-sync': () => syncRefundsNow(),
     'inq-filter': (t) => { S.inqStatus = t.dataset.v; loadInquiries(); },
     'inq-search': () => loadInquiries(),
     'inq-open': (t) => openInquiry(t.dataset.id),

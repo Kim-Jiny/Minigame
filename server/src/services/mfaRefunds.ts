@@ -132,14 +132,59 @@ async function googleAccessToken(sa: { client_email: string; private_key: string
   return ((await res.json()) as { access_token: string }).access_token;
 }
 
-/** 최근 [days]일 사이 취소/환불된 Play 거래를 조회해 반영한다. 반영 건수를 돌려준다. */
-export async function syncGoogleVoidedPurchases(days = 7): Promise<number> {
+/** 관리자 화면 표시용 감지 상태(서버 재시작 시 초기화되는 메모리 값). */
+export const refundStatus = {
+  google: {
+    configured: false,
+    lastRunAt: null as number | null,
+    ok: null as boolean | null,
+    error: '',
+    seen: 0, // 마지막 조회에서 Google이 알려준 취소/환불 건수
+    applied: 0, // 그중 이번에 새로 반영한 건수
+  },
+  apple: {
+    lastAt: null as number | null,
+    lastType: '',
+    lastApplied: null as boolean | null,
+    total: 0,
+  },
+};
+
+export function recordAppleNotification(type: string, applied: boolean | null): void {
+  refundStatus.apple.lastAt = Date.now();
+  refundStatus.apple.lastType = type;
+  refundStatus.apple.lastApplied = applied;
+  refundStatus.apple.total++;
+}
+
+/** 조회를 실행하고 결과/오류를 [refundStatus]에 기록한다(주기 실행과 관리자 수동 실행 공용). */
+export async function runGoogleSync(days: number): Promise<{ seen: number; applied: number }> {
+  refundStatus.google.configured = !!serviceAccount();
+  try {
+    const r = await syncGoogleVoidedPurchases(days);
+    refundStatus.google.lastRunAt = Date.now();
+    refundStatus.google.ok = refundStatus.google.configured;
+    refundStatus.google.error = refundStatus.google.configured ? '' : 'MFA_PLAY_SERVICE_ACCOUNT_JSON 미설정';
+    refundStatus.google.seen = r.seen;
+    refundStatus.google.applied = r.applied;
+    return r;
+  } catch (e: any) {
+    refundStatus.google.lastRunAt = Date.now();
+    refundStatus.google.ok = false;
+    refundStatus.google.error = String(e?.message || e).slice(0, 300);
+    throw e;
+  }
+}
+
+/** 최근 [days]일 사이 취소/환불된 Play 거래를 조회해 반영한다. */
+export async function syncGoogleVoidedPurchases(days = 7): Promise<{ seen: number; applied: number }> {
   const sa = serviceAccount();
   const pool = getPool();
-  if (!sa || !pool) return 0;
+  if (!sa || !pool) return { seen: 0, applied: 0 };
   const token = await googleAccessToken(sa);
   const startTime = Date.now() - days * 24 * 60 * 60 * 1000;
   let applied = 0;
+  let seen = 0;
   let pageToken: string | undefined;
   do {
     const url = new URL(
@@ -158,16 +203,18 @@ export async function syncGoogleVoidedPurchases(days = 7): Promise<number> {
       // verifyAndroid 가 transaction_id 를 `orderId || purchaseToken` 으로 저장하므로 같은 규칙으로 찾는다.
       const txn = v.orderId || v.purchaseToken;
       if (!txn) continue;
+      seen++;
       const out = await applyMfaRefund(pool, 'android', txn, undefined, `play_voided_${v.voidedReason ?? 0}`);
       if (out.applied) applied++;
     }
     pageToken = data.tokenPagination?.nextPageToken;
   } while (pageToken);
-  return applied;
+  return { seen, applied };
 }
 
 /** 서버 시작 시 한 번 호출 — 서비스 계정이 설정돼 있으면 주기적으로(기본 1시간) Play 환불을 조회한다. */
 export function startMfaRefundWatcher(intervalMs = 60 * 60 * 1000): void {
+  refundStatus.google.configured = !!serviceAccount();
   if (!serviceAccount()) {
     console.log('MFA refunds: MFA_PLAY_SERVICE_ACCOUNT_JSON 미설정 — Google Play 환불 자동 조회 비활성');
     return;
@@ -176,9 +223,9 @@ export function startMfaRefundWatcher(intervalMs = 60 * 60 * 1000): void {
   const run = async () => {
     try {
       // 첫 실행은 API 최대 조회 기간(30일)으로 훑어 배포 이전에 이미 환불된 건까지 반영한다.
-      const n = await syncGoogleVoidedPurchases(first ? 30 : 7);
+      const r = await runGoogleSync(first ? 30 : 7);
       first = false;
-      if (n > 0) console.log(`MFA refunds: Play 환불 ${n}건 반영`);
+      if (r.applied > 0) console.log(`MFA refunds: Play 환불 ${r.applied}건 반영`);
     } catch (e) {
       console.error('MFA refunds: Play 환불 조회 실패', e);
     }
